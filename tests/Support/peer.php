@@ -6,6 +6,8 @@ declare(strict_types=1);
 //
 // Usage: php peer.php <base64 JSON script>
 //
+// With TRICORE_PEER_LOG set, every REQUEST payload is appended to that file, one per line.
+//
 // It prints the port it listens on, accepts one connection, and plays one step
 // per inbound frame. A step is one of:
 //   {"reply": [tag, json]}   a frame carrying this JSON
@@ -75,8 +77,14 @@ while (true) {
         break;
     }
     ['tag' => $tag, 'length' => $length] = unpack('Ctag/Nlength', substr($header, 1));
-    if ($length > 0 && $readExactly($socket, $length) === null) {
+    $payload = $length > 0 ? $readExactly($socket, $length) : '';
+    if ($payload === null) {
         break;
+    }
+    // A test that wants to see what the client sent names a file to keep it in.
+    $log = getenv('TRICORE_PEER_LOG');
+    if ($tag === 2 && is_string($log) && $log !== '') {
+        file_put_contents($log, $payload . "\n", FILE_APPEND);
     }
     if ($tag === 7) {
         // CLOSE is answered with BYE, as a real server does.

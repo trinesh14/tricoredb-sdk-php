@@ -31,8 +31,10 @@ final class ServerException extends TriCoreException
      *
      * @param Response $response The refused response.
      * @param bool $inTransaction Whether a session transaction was open on the connection.
+     * @param int|null $retried How many times the client already sent it again; null when following
+     *     the leader is off.
      */
-    public static function fromResponse(Response $response, bool $inTransaction): self
+    public static function fromResponse(Response $response, bool $inTransaction, ?int $retried = 0): self
     {
         $message = sprintf(
             '%s (server status: %s)',
@@ -42,15 +44,15 @@ final class ServerException extends TriCoreException
         if ($response->getErrorCode() === ErrorCode::NOT_LEADER) {
             $hint = $response->getLeaderHint();
             $message .= $hint !== null
-                ? sprintf(
-                    ' [not_leader: the leader serves clients at `%s`. This driver does not follow the hint '
-                    . 'on its own; connect there and send the request again.',
-                    $hint
-                )
+                ? sprintf(' [not_leader: the leader serves clients at `%s`.', $hint)
                 : ' [not_leader: there is no leader address to name (an election is in progress, or the '
-                . 'node has no leader address configured); wait and try again.';
+                . 'node has no leader address configured).';
             if ($inTransaction) {
                 $message .= ' The open session transaction is over: it is bound to this connection.';
+            } elseif ($retried === null) {
+                $message .= ' Following the leader is off: send the request there yourself.';
+            } elseif ($retried > 0) {
+                $message .= sprintf(' The client sent it again %d time(s) and was refused each time.', $retried);
             }
             $message .= ']';
         }

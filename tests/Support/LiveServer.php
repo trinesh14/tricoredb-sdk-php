@@ -53,22 +53,44 @@ final class LiveServer
     private function __construct(
         private readonly string $directory,
         public readonly string $host,
-        public readonly int $port
+        public readonly int $port,
+        public readonly string $user = 'admin',
+        public readonly string $secret = 'pw'
     ) {
+    }
+
+    /**
+     * A server that is already running, named by TRICORE_HOST (with TRICORE_PORT,
+     * TRICORE_USER and TRICORE_SECRET). It is used as it is and never stopped.
+     */
+    private static function running(): ?self
+    {
+        $host = getenv('TRICORE_HOST');
+        if ($host === false || $host === '') {
+            return null;
+        }
+
+        return new self(
+            '',
+            $host,
+            (int) (getenv('TRICORE_PORT') ?: 8427),
+            getenv('TRICORE_USER') ?: 'admin',
+            getenv('TRICORE_SECRET') ?: ''
+        );
     }
 
     /** Why the live tests cannot run, or null when they can. */
     public static function skipReason(): ?string
     {
-        return self::binary() === null
-            ? 'no tricore-server binary: set TRICORE_SERVER_BIN, or run one from the Docker image (see the README)'
+        return self::running() === null && self::binary() === null
+            ? 'no server: set TRICORE_HOST to one that is running, or TRICORE_SERVER_BIN to a binary (see the README)'
             : null;
     }
 
     /** One server for the whole run, started on first use. */
     public static function shared(): self
     {
-        return self::$shared ??= self::start();
+        return self::$shared ??= self::running() ?? self::start();
     }
 
     /** Connect as `admin`. */
@@ -77,8 +99,8 @@ final class LiveServer
         return Client::connect(
             host: $this->host,
             port: $this->port,
-            user: 'admin',
-            secret: 'pw',
+            user: $this->user,
+            secret: $this->secret,
             connectTimeout: 15.0,
             readTimeout: $readTimeout
         );
@@ -86,6 +108,9 @@ final class LiveServer
 
     public function __destruct()
     {
+        if ($this->directory === '') {
+            return;
+        }
         if (is_resource($this->process)) {
             proc_terminate($this->process);
             proc_close($this->process);

@@ -33,6 +33,8 @@ use TriCoreDb\Protocol\Transport;
  */
 final class Client
 {
+    use Operations;
+
     /** The port a TriCoreDB server listens on by default. */
     public const DEFAULT_PORT = 8427;
 
@@ -40,6 +42,12 @@ final class Client
     public const DEFAULT_DATABASE = 'main';
 
     private const CLOSE_TIMEOUT_SECONDS = 2.0;
+
+    /** Following the leader: the longest pause between attempts, in seconds. */
+    private const MAX_LEADER_RETRY_DELAY_SECONDS = 2.0;
+
+    /** Following the leader: the connect budget for the new connection, in seconds. */
+    private const FOLLOW_CONNECT_TIMEOUT_SECONDS = 3.0;
 
     private string $database;
 
@@ -57,7 +65,25 @@ final class Client
 
     private bool $transactionOpen = false;
 
-    private function __construct(private readonly Transport $transport, string $database)
+    private bool $followLeader = true;
+
+    private int $leaderRetries = 5;
+
+    private float $leaderRetryDelay = 0.25;
+
+    private string $address = '';
+
+    /** Whether this object closes its transport when it goes away. */
+    private bool $ownsTransport = true;
+
+    /**
+     * What connect() was given, to open a connection to the leader the same way.
+     *
+     * @var array{user: ?string, secret: string, connectTimeout: float, readTimeout: ?float, tls: ?TlsOptions, clientName: ?string, features: int}|null
+     */
+    private ?array $connectOptions = null;
+
+    private function __construct(private Transport $transport, string $database)
     {
         $this->database = $database;
         $this->requestPrefix = sprintf('php-%x-%s', getmypid() ?: 0, bin2hex(random_bytes(4)));
@@ -77,6 +103,13 @@ final class Client
      * @param TlsOptions|null $tls TLS settings, or null for plaintext.
      * @param string|null $clientName How this client names itself in the handshake.
      * @param int $features Capabilities to ask for; see {@see Features}.
+     * @param bool $followLeader Send a request the server refused with `not_leader` again: to the leader
+     *     the refusal names, over a new connection that replaces this one (same user, secret and TLS
+     *     settings, with the leader's host as the certificate name), or, while no leader is known, to the
+     *     same node after a pause. Safe because a `not_leader` refusal was applied nowhere; never inside
+     *     a session transaction.
+     * @param int $leaderRetries How many times a refused request is sent again.
+     * @param float $leaderRetryDelay The first pause, in seconds; it doubles up to 2.
      * @throws TriCoreException When the connection, handshake or login fails.
      */
     public static function connect(
@@ -90,7 +123,10 @@ final class Client
         ?int $requestTimeoutMs = null,
         ?TlsOptions $tls = null,
         ?string $clientName = null,
-        int $features = Features::ALL
+        int $features = Features::ALL,
+        bool $followLeader = true,
+        int $leaderRetries = 5,
+        float $leaderRetryDelay = 0.25
     ): self {
         $transport = Transport::open($host, $port, $connectTimeout, $tls);
         $client = new self($transport, $database);
@@ -107,13 +143,61 @@ final class Client
         }
         $client->setReadTimeout($readTimeout);
         $client->setRequestTimeoutMs($requestTimeoutMs);
+        $client->setFollowLeader($followLeader);
+        $client->setLeaderRetries($leaderRetries);
+        $client->setLeaderRetryDelay($leaderRetryDelay);
+        $client->address = self::joinAddress($host, $port);
+        $client->connectOptions = [
+            'user' => $user,
+            'secret' => $secret,
+            'connectTimeout' => $connectTimeout,
+            'readTimeout' => $readTimeout,
+            'tls' => $tls,
+            'clientName' => $clientName,
+            'features' => $features,
+        ];
 
         return $client;
     }
 
     public function __destruct()
     {
-        $this->transport->close();
+        if ($this->ownsTransport) {
+            $this->transport->close();
+        }
+    }
+
+    /**
+     * Whether to send a `not_leader` refusal again, to the leader. On by default;
+     * see {@see Client::connect()}.
+     */
+    public function setFollowLeader(bool $follow): void
+    {
+        $this->followLeader = $follow;
+    }
+
+    /** How many times a refused request is sent again. */
+    public function setLeaderRetries(int $retries): void
+    {
+        if ($retries < 0) {
+            throw new InvalidValueException('leader retries must not be negative');
+        }
+        $this->leaderRetries = $retries;
+    }
+
+    /** The first pause, in seconds, before asking again; it doubles up to 2. */
+    public function setLeaderRetryDelay(float $seconds): void
+    {
+        if ($seconds < 0) {
+            throw new InvalidValueException('the leader retry delay must not be negative');
+        }
+        $this->leaderRetryDelay = $seconds;
+    }
+
+    /** The `host:port` this connection talks to. It changes when the client follows the leader. */
+    public function getAddress(): string
+    {
+        return $this->address;
     }
 
     // ---- connection state ----------------------------------------------------
@@ -246,10 +330,11 @@ final class Client
      * @param mixed $op An externally tagged operation.
      * @param string|null $database The database; null uses the connection's.
      * @param string|null $correlationId An id the server echoes into its logs; needs CORRELATION_ID.
+     * @param string|null $txn An open document or graph transaction the request runs inside.
      * @return Response Only a response whose status is `ok`.
      * @throws ServerException For any other status.
      */
-    public function request(mixed $op, ?string $database = null, ?string $correlationId = null): Response
+    public function request(mixed $op, ?string $database = null, ?string $correlationId = null, ?string $txn = null): Response
     {
         $payload = [
             'request_id' => $this->nextRequestId(),
@@ -270,6 +355,45 @@ final class Client
                 'llm' => null,
             ];
         }
+        if ($txn !== null) {
+            $payload['options'] = ($payload['options'] ?? []) + ['txn' => $txn];
+        }
+        $pause = $this->leaderRetryDelay;
+        for ($retried = 0;; $retried++) {
+            $response = $this->sendRequest($payload);
+            if ($response->isOk()) {
+                return $response;
+            }
+            // A `not_leader` refusal was applied nowhere, so sending it again cannot
+            // apply it twice. A session transaction belongs to this connection.
+            if ($response->isRedirect() && $this->followLeader && !$this->transactionOpen
+                && $retried < $this->leaderRetries) {
+                $hint = $response->getLeaderHint();
+                if ($hint !== null && $hint !== $this->address && $this->moveTo($hint)) {
+                    continue;
+                }
+                usleep((int) round($pause * 1_000_000));
+                $pause = min(max($pause * 2, 0.001), self::MAX_LEADER_RETRY_DELAY_SECONDS);
+                continue;
+            }
+            $error = ServerException::fromResponse(
+                $response,
+                $this->transactionOpen,
+                $this->followLeader ? $retried : null
+            );
+            if ($response->isRedirect()) {
+                $this->transactionOpen = false;
+            }
+
+            throw $error;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function sendRequest(array $payload): Response
+    {
         [$tag, $body] = $this->exchange(FrameTag::REQUEST, $payload);
         if ($tag === FrameTag::ERROR) {
             throw new ProtocolException(self::errorText($body), self::errorCode($body));
@@ -277,17 +401,84 @@ final class Client
         if ($tag !== FrameTag::RESPONSE) {
             $this->failStream(sprintf('expected RESPONSE, got %s', FrameTag::name($tag)));
         }
-        $response = Response::fromWire($body);
-        if (!$response->isOk()) {
-            $error = ServerException::fromResponse($response, $this->transactionOpen);
-            if ($response->isRedirect()) {
-                $this->transactionOpen = false;
-            }
 
-            throw $error;
+        return Response::fromWire($body);
+    }
+
+    /**
+     * Replace this connection with one to `$target`, opened the way this one was.
+     *
+     * @return bool False, leaving this connection untouched, when that fails.
+     */
+    private function moveTo(string $target): bool
+    {
+        $options = $this->connectOptions;
+        $parsed = self::splitAddress($target);
+        if ($options === null || $parsed === null) {
+            return false;
         }
+        [$host, $port] = $parsed;
+        $tls = $options['tls'];
+        if ($tls !== null) {
+            // The leader's certificate is checked against the name the hint gives.
+            $tls = new TlsOptions(
+                caFile: $tls->caFile,
+                serverName: $host,
+                dangerAcceptInvalidCerts: $tls->dangerAcceptInvalidCerts,
+                clientCertFile: $tls->clientCertFile,
+                clientKeyFile: $tls->clientKeyFile
+            );
+        }
+        $budget = $options['connectTimeout'] > 0
+            ? min($options['connectTimeout'], self::FOLLOW_CONNECT_TIMEOUT_SECONDS)
+            : self::FOLLOW_CONNECT_TIMEOUT_SECONDS;
+        try {
+            $fresh = self::connect(
+                host: $host,
+                port: $port,
+                user: $options['user'],
+                secret: $options['secret'],
+                database: $this->database,
+                connectTimeout: $budget,
+                readTimeout: $options['readTimeout'],
+                tls: $tls,
+                clientName: $options['clientName'],
+                features: $options['features'],
+                followLeader: false
+            );
+        } catch (TriCoreException) {
+            return false;
+        }
+        $old = $this->transport;
+        $this->transport = $fresh->transport;
+        $fresh->ownsTransport = false;
+        $this->sessionId = $fresh->sessionId;
+        $this->grantedFeatures = $fresh->grantedFeatures;
+        $this->address = $target;
+        $old->close();
 
-        return $response;
+        return true;
+    }
+
+    /**
+     * `host:port` or `[v6]:port`, as a `leader_hint` names it.
+     *
+     * @return array{0: string, 1: int}|null
+     */
+    private static function splitAddress(string $address): ?array
+    {
+        if (preg_match('/^\[([^\]]+)\]:(\d+)$/', $address, $m) !== 1
+            && preg_match('/^([^:]+):(\d+)$/', $address, $m) !== 1) {
+            return null;
+        }
+        $port = (int) $m[2];
+
+        return $port >= 1 && $port <= 65535 ? [$m[1], $port] : null;
+    }
+
+    private static function joinAddress(string $host, int $port): string
+    {
+        return str_contains($host, ':') ? sprintf('[%s]:%d', $host, $port) : sprintf('%s:%d', $host, $port);
     }
 
     // ---- SQL -----------------------------------------------------------------
@@ -721,13 +912,13 @@ final class Client
      * @param array<string, mixed>|object $document
      * @param string|null $id An explicit id; null lets the server choose.
      */
-    public function docInsert(string $collection, array|object $document, ?string $id = null, ?string $database = null): string
+    public function docInsert(string $collection, array|object $document, ?string $id = null, ?string $database = null, ?string $txn = null): string
     {
         $json = $this->document('Insert', [
             'collection' => $collection,
             'id' => $id,
             'document' => Json::object($document, 'document'),
-        ], $database)->json('Insert');
+        ], $database, $txn)->json('Insert');
         if (!is_array($json) || !is_string($json['id'] ?? null)) {
             throw new ProtocolException('Insert answered without a document id', ErrorCode::PROTOCOL);
         }
@@ -740,9 +931,9 @@ final class Client
      *
      * @return array<string, mixed>|null
      */
-    public function docGet(string $collection, string $id, ?string $database = null): ?array
+    public function docGet(string $collection, string $id, ?string $database = null, ?string $txn = null): ?array
     {
-        $documents = $this->document('Get', ['collection' => $collection, 'id' => $id], $database)->documents('Get');
+        $documents = $this->document('Get', ['collection' => $collection, 'id' => $id], $database, $txn)->documents('Get');
 
         return $documents[0] ?? null;
     }
@@ -752,13 +943,13 @@ final class Client
      *
      * @return list<array<string, mixed>>
      */
-    public function docFind(string $collection, ?Filter $filter = null, ?int $limit = null, ?string $database = null): array
+    public function docFind(string $collection, ?Filter $filter = null, ?int $limit = null, ?string $database = null, ?string $txn = null): array
     {
         return $this->document('Find', [
             'collection' => $collection,
             'filter' => $filter ?? Filter::all(),
             'limit' => $limit,
-        ], $database)->documents('Find');
+        ], $database, $txn)->documents('Find');
     }
 
     /**
@@ -766,13 +957,13 @@ final class Client
      *
      * @param array<string, mixed>|object $set
      */
-    public function docUpdate(string $collection, string $id, array|object $set, ?string $database = null): void
+    public function docUpdate(string $collection, string $id, array|object $set, ?string $database = null, ?string $txn = null): void
     {
         $this->document('Update', [
             'collection' => $collection,
             'id' => $id,
             'set' => Json::object($set, 'set'),
-        ], $database);
+        ], $database, $txn);
     }
 
     /**
@@ -782,14 +973,14 @@ final class Client
      * @param array<string, int|float>|null $inc
      * @return array<string, mixed> `updated`, `inserted` and `id`.
      */
-    public function docUpdateOne(string $collection, string $id, ?array $set = null, ?array $inc = null, bool $upsert = false, ?string $database = null): array
+    public function docUpdateOne(string $collection, string $id, ?array $set = null, ?array $inc = null, bool $upsert = false, ?string $database = null, ?string $txn = null): array
     {
         return self::map($this->document('UpdateOne', [
             'collection' => $collection,
             'id' => $id,
             'update' => self::updateBody($set, $inc),
             'upsert' => $upsert,
-        ], $database)->json('UpdateOne'));
+        ], $database, $txn)->json('UpdateOne'));
     }
 
     /**
@@ -799,19 +990,19 @@ final class Client
      * @param array<string, int|float>|null $inc
      * @return array<string, mixed> `matched` and `modified`.
      */
-    public function docUpdateMany(string $collection, Filter $filter, ?array $set = null, ?array $inc = null, ?string $database = null): array
+    public function docUpdateMany(string $collection, Filter $filter, ?array $set = null, ?array $inc = null, ?string $database = null, ?string $txn = null): array
     {
         return self::map($this->document('UpdateMany', [
             'collection' => $collection,
             'filter' => $filter,
             'update' => self::updateBody($set, $inc),
-        ], $database)->json('UpdateMany'));
+        ], $database, $txn)->json('UpdateMany'));
     }
 
     /** Delete one document by id. */
-    public function docDelete(string $collection, string $id, ?string $database = null): void
+    public function docDelete(string $collection, string $id, ?string $database = null, ?string $txn = null): void
     {
-        $this->document('Delete', ['collection' => $collection, 'id' => $id], $database);
+        $this->document('Delete', ['collection' => $collection, 'id' => $id], $database, $txn);
     }
 
     /** Create an index on a field. */
@@ -857,7 +1048,7 @@ final class Client
      * @param list<Stage> $pipeline
      * @return list<array<string, mixed>>
      */
-    public function docAggregate(string $collection, array $pipeline, ?string $database = null): array
+    public function docAggregate(string $collection, array $pipeline, ?string $database = null, ?string $txn = null): array
     {
         foreach ($pipeline as $stage) {
             if (!$stage instanceof Stage) {
@@ -868,7 +1059,7 @@ final class Client
         return $this->document('Aggregate', [
             'collection' => $collection,
             'pipeline' => array_values($pipeline),
-        ], $database)->documents('Aggregate');
+        ], $database, $txn)->documents('Aggregate');
     }
 
     // ---- vectors -------------------------------------------------------------
@@ -1422,9 +1613,12 @@ final class Client
 
             throw $e;
         }
-        $this->transactionOpen = $keyword === 'BEGIN';
+        $outcome = self::map($response->json($keyword));
+        // A BEGIN inside an open transaction opens a nested block, and the COMMIT or
+        // ROLLBACK that ends it answers with `nested_depth`: the outer one is still open.
+        $this->transactionOpen = $keyword === 'BEGIN' || array_key_exists('nested_depth', $outcome);
 
-        return self::map($response->json($keyword));
+        return $outcome;
     }
 
     /**
@@ -1447,9 +1641,9 @@ final class Client
     /**
      * @param array<string, mixed> $body
      */
-    private function document(string $variant, array $body, ?string $database): Response
+    private function document(string $variant, array $body, ?string $database, ?string $txn = null): Response
     {
-        return $this->request(['Document' => [$variant => $body]], $database);
+        return $this->request(['Document' => [$variant => $body]], $database, null, $txn);
     }
 
     /**

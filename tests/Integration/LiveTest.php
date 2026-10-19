@@ -271,6 +271,6 @@ final class LiveTest extends TestCase
 
     private static function unique(string $prefix): string
     {
-        return $prefix . '_' . bin2hex(random_bytes(5));
+        return 'php_' . $prefix . '_' . bin2hex(random_bytes(5));
     }
 }

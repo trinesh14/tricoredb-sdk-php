@@ -47,7 +47,8 @@ class TriCoreException extends \RuntimeException
      * The `host:port` a `not_leader` refusal names, or null.
      *
      * Absent mid-election, on a node without Raft, or when the leader has no
-     * configured address. This SDK never dials it for you.
+     * configured address. Unless following the leader is off, the client has
+     * already sent the request there before throwing.
      */
     public function getLeaderHint(): ?string
     {

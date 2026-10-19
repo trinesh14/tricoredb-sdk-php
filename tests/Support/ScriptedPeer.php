@@ -131,7 +131,9 @@ final class ScriptedPeer
             user: $user,
             secret: 'pw',
             connectTimeout: 5.0,
-            readTimeout: $readTimeout
+            readTimeout: $readTimeout,
+            // A scripted peer plays one conversation; FollowLeaderTest covers following.
+            followLeader: false
         );
     }
 

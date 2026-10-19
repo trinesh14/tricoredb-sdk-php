@@ -13,6 +13,12 @@ namespace TriCoreDb;
 final class ErrorCode
 {
     public const NOT_LEADER = 'not_leader';
+    /**
+     * A request a follower handed to the leader and lost the answer to, or one the
+     * leader could not confirm. It may or may not have been applied, so the client
+     * never sends it again.
+     */
+    public const OUTCOME_UNKNOWN = 'outcome_unknown';
     public const PERM_DENIED = 'perm.denied';
     public const REQUEST_INVALID = 'request.invalid';
     public const REQUEST_MALFORMED = 'request.malformed';

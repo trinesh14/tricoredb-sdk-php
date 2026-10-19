@@ -78,7 +78,7 @@ final class ResponseTest extends TestCase
 
         $error = ServerException::fromResponse($response, false);
         self::assertNull($error->getLeaderHint());
-        self::assertStringContainsString('wait and try again', $error->getMessage());
+        self::assertStringContainsString('no leader address to name', $error->getMessage());
     }
 
     public function testRowsAreAddressableByPositionAndByName(): void

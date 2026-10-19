@@ -10,7 +10,7 @@ namespace TriCoreDb;
 final class Version
 {
     /** Kept in step with the release tag. */
-    public const VERSION = '0.1.0';
+    public const VERSION = '0.3.0';
 
     private function __construct()
     {
