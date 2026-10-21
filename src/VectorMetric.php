@@ -13,4 +13,8 @@ enum VectorMetric: string
     case Cosine = 'cosine';
     case Dot = 'dot';
     case L2 = 'l2';
+    /** Manhattan distance, the sum of absolute differences; negated, as L2 is. */
+    case L1 = 'l1';
+    /** Chebyshev distance, the largest absolute difference; negated, as L2 is. */
+    case Linf = 'linf';
 }

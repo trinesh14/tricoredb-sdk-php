@@ -1294,6 +1294,7 @@ trait Operations
         array $options = [],
         ?string $database = null
     ): array {
+        /** @var array{offset?: int, include_metadata?: bool, max_distance?: float, ef_search?: int, exact?: bool, score_metric?: 'cosine'|'dot'|'l2'|'l1'|'linf', filter_strategy?: 'auto'|'graph'|'exact', using?: string, tenant?: string, namespace?: string, sparse?: array<string, mixed>, hybrid_alpha?: float, explain?: bool, score_expr?: string} $options */
         $response = $this->operation('Vector', 'SearchBatch', [
             'collection' => $collection,
             'vectors' => array_map(self::numbers(...), array_values($vectors)),

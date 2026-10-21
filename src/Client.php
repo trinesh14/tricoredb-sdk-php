@@ -1131,16 +1131,19 @@ final class Client
      *
      * @param list<int|float> $values
      * @param array<string, mixed>|null $filter Metadata fields that must match exactly.
+     * @param array{offset?: int, include_metadata?: bool, max_distance?: float, ef_search?: int, exact?: bool, score_metric?: 'cosine'|'dot'|'l2'|'l1'|'linf', filter_strategy?: 'auto'|'graph'|'exact', using?: string, tenant?: string, namespace?: string, sparse?: array<string, mixed>, hybrid_alpha?: float, explain?: bool, score_expr?: string} $options
+     *        The server's search options by their wire names; last, so a call that passes
+     *        `$database` by position is unchanged.
      * @return list<array<string, mixed>> `id`, `score` and `metadata`.
      */
-    public function vectorSearch(string $collection, array $values, int $topK, ?array $filter = null, ?string $database = null): array
+    public function vectorSearch(string $collection, array $values, int $topK, ?array $filter = null, ?string $database = null, array $options = []): array
     {
         return self::list($this->vector('Search', [
             'collection' => $collection,
             'vector' => self::numbers($values),
             'top_k' => $topK,
             'filter' => $filter === null || $filter === [] ? null : Json::object($filter, 'filter'),
-        ], $database)->json('Search'), 'results');
+        ] + $options, $database)->json('Search'), 'results');
     }
 
     /**

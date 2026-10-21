@@ -974,6 +974,18 @@ final class OperationsTest extends TestCase
             null,
             static fn (Client $db): mixed => $db->vectorSearchBatch('x-collection', [[1.0, 0.0], [0.0, 1.0]], 5, filter: ['k' => 1, 'name' => 'ada'], minScore: 5.5, includeVectors: true, options: ['offset' => 2, 'exact' => true, 'using' => 'title']),
         ];
+        yield 'vectorSearch with the newest options' => [
+            '{"Vector":{"Search":{"collection":"x-collection","vector":[1.0,0.0],"top_k":5,"filter":null,"score_metric":"linf","filter_strategy":"exact","hybrid_alpha":0.25,"explain":true,"score_expr":"score * 2"}}}',
+            '{"Json":{"count":1,"results":[{"id":"a","metadata":{"kind":"x"},"score":1.0}]}}',
+            null,
+            static fn (Client $db): mixed => $db->vectorSearch('x-collection', [1.0, 0.0], 5, options: ['score_metric' => 'linf', 'filter_strategy' => 'exact', 'hybrid_alpha' => 0.25, 'explain' => true, 'score_expr' => 'score * 2']),
+        ];
+        yield 'vectorCreateCollection with l1 and binary' => [
+            '{"Vector":{"CreateCollection":{"collection":"x-collection","dimension":4,"metric":"l1","quantization":"binary"}}}',
+            '{"Json":{"created":true}}',
+            null,
+            static fn (Client $db): mixed => $db->vectorCreateCollection('x-collection', 4, \TriCoreDb\VectorMetric::L1, \TriCoreDb\VectorQuantization::Binary),
+        ];
         yield 'vectorSearchBatch with only what it requires' => [
             '{"Vector":{"SearchBatch":{"collection":"x-collection","vectors":[[1.0,0.0],[0.0,1.0]],"top_k":5,"filter":null,"min_score":null,"include_vectors":false}}}',
             '{"Json":{"count":1,"results":[[{"id":"a","metadata":{"kind":"x"},"score":1.0}]]}}',
