@@ -28,6 +28,7 @@ SQL, documents, vectors, graphs and cache over one native connection.
 - [Vectors](#vectors)
 - [Graphs](#graphs)
 - [Operations added for server 0.1.0-rc.3](#operations-added-for-server-010-rc3)
+- [Added in 1.0](#added-in-10)
 - [LLM context](#llm-context)
 - [Admin](#admin)
 - [Errors](#errors)
@@ -50,7 +51,7 @@ composer require tricoredb/tricoredb
 ## Running a server
 
 ```bash
-docker run --rm -p 8427:8427 trinesh14/tricoredb:0.1.0-rc.1-r2
+docker run --rm -p 8427:8427 trinesh14/tricoredb:1.0.0-rc.1
 ```
 
 The image listens on 8427 and speaks the `tricore` protocol this package uses.
@@ -415,6 +416,58 @@ as the server's own JSON object, as an array with the server's field names.
 Sorted-set bounds come from `ScoreBound` (a bare number is an inclusive bound) and
 expiries from `CacheExpiry`; search `options` are the server's own names (`offset`,
 `exact`, `using`, `namespace`, ...).
+
+## Added in 1.0
+
+The 1.0 series is shared by every TriCoreDB SDK, which carry the same surface. These
+methods and builders join the PHP client in 1.0.
+
+### Query cache
+
+`queryCached` runs a query, caches its rows, and serves the cache on the next call
+until the TTL runs out — cache-aside without a separate round of your own.
+
+```php
+$rows = $db->queryCached(
+    'SELECT * FROM people WHERE city = ?',
+    ['Pune'],
+    ['ttlMs' => 30_000, 'stampede' => true],
+);
+
+$db->queryCacheInvalidate('SELECT * FROM people WHERE city = ?', ['Pune']);
+```
+
+The cache key is derived from the SQL, its parameters and an optional `scope`. Pass
+`force` to skip the cached copy, `stampede` for single-flight refresh, or `key`,
+`scope` and `namespace` to share or isolate entries. A cached payload that is not
+rows is refused.
+
+### Cache geospatial and stream groups
+
+| Method | Server operation | What it does |
+| --- | --- | --- |
+| `cacheGeoAdd` | `Cache.GeoAdd` | Add members with longitude/latitude to a geo set |
+| `cacheGeoPos` | `Cache.GeoPos` | The positions of named members, null where absent |
+| `cacheGeoDist` | `Cache.GeoDist` | The distance in metres between two members |
+| `cacheGeoSearch` | `Cache.GeoSearch` | Members within a radius or box of a centre, nearest first |
+| `cacheXGroupCreate` | `Cache.XGroupCreate` | Create a consumer group on a stream |
+| `cacheXReadGroup` | `Cache.XReadGroup` | Read new or pending entries as a group consumer |
+| `cacheXAck` | `Cache.XAck` | Acknowledge delivered entries |
+| `cacheXPending` | `Cache.XPending` | The entries delivered but not yet acknowledged |
+
+Build geo arguments with `CacheGeo::member`, `point`, `radius` and `box`.
+
+### Document filter and aggregation builders
+
+`Filter` gains `nin`, `containsAll`, `exists`, `regex`, `prefix`, `text`,
+`elemMatch`, `size`, `type`, `geoBox`, `geoNear`, `collated`, `or` and `not`.
+`Stage` gains `set`, `unwind`, `unset`, `replaceRoot`, `bucket`, `lookup`, `facet`
+and `graphLookup`.
+
+### Vector distances
+
+`vectorSearch` and the other search methods accept the `l1`, `linf` and `binary`
+distances alongside the existing ones.
 
 ## LLM context
 

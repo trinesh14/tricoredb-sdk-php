@@ -83,6 +83,100 @@ final class Stage implements \JsonSerializable
     }
 
     /**
+     * Set or compute top-level fields; an expression reads the document as it
+     * entered the stage.
+     *
+     * @param array<string, mixed> $fields
+     */
+    public static function set(array $fields): self
+    {
+        return new self(['Set' => (object) $fields]);
+    }
+
+    /** Emit one document per element of the array at `$field`. */
+    public static function unwind(string $field): self
+    {
+        return new self(['Unwind' => $field]);
+    }
+
+    /** Drop the named top-level fields. */
+    public static function unset(string ...$fields): self
+    {
+        return new self(['Unset' => array_values($fields)]);
+    }
+
+    /** Promote the sub-document at `$field` to be the whole document. */
+    public static function replaceRoot(string $field): self
+    {
+        return new self(['ReplaceRoot' => $field]);
+    }
+
+    /**
+     * Group documents into ranges of `$groupBy` by `$boundaries`; `$output`
+     * defaults to a count.
+     *
+     * @param list<mixed> $boundaries
+     * @param list<Accumulator>|null $output
+     */
+    public static function bucket(string $groupBy, array $boundaries, mixed $default = null, ?array $output = null): self
+    {
+        return new self(['Bucket' => [
+            'group_by' => $groupBy,
+            'boundaries' => array_values($boundaries),
+            'default' => $default,
+            'output' => array_values($output ?? []),
+        ]]);
+    }
+
+    /** Left-join `$from`, adding each document an array `$as` of the matching documents. */
+    public static function lookup(string $from, string $localField, string $foreignField, string $as): self
+    {
+        return new self(['Lookup' => [
+            'from' => $from,
+            'local_field' => $localField,
+            'foreign_field' => $foreignField,
+            'as' => $as,
+        ]]);
+    }
+
+    /**
+     * Run several sub-pipelines over the same input, each named branch an array
+     * in the output.
+     *
+     * @param array<string, list<self>> $branches
+     */
+    public static function facet(array $branches): self
+    {
+        return new self(['Facet' => (object) $branches]);
+    }
+
+    /**
+     * Recursive join: follow `$connectFromField` to `$connectToField` from
+     * `$startWith`, into the array `$as`.
+     */
+    public static function graphLookup(
+        string $from,
+        string $startWith,
+        string $connectFromField,
+        string $connectToField,
+        string $as,
+        ?int $maxDepth = null,
+        ?string $depthField = null,
+        ?Filter $restrictSearchWithMatch = null,
+    ): self {
+        return new self(['GraphLookup' => [
+            'from' => $from,
+            'start_with' => $startWith,
+            'connect_from_field' => $connectFromField,
+            'connect_to_field' => $connectToField,
+            'as' => $as,
+            'max_depth' => $maxDepth,
+            'depth_field' => $depthField,
+            'restrict_search_with_match' => $restrictSearchWithMatch,
+        ]]);
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function jsonSerialize(): array

@@ -510,6 +510,105 @@ final class Client
     }
 
     /**
+     * Cache-aside over {@see self::query()}. A hit returns the rows from the
+     * cache without running the SQL; a miss runs the query once and stores the
+     * result for `$options['ttl_ms']` (required). Only the rows are cached.
+     *
+     * The key defaults to a length-framed SHA-256 of the SQL, bound params and
+     * `$options['scope']`; set `scope` for any query whose result depends on who
+     * is asking. `$options['stampede']` turns on stale-while-revalidate with
+     * lease-based stampede protection; `$options['force']` recomputes. A cached
+     * entry that is not a rows payload is rejected rather than served.
+     *
+     * @param array<mixed> $params
+     * @param array{ttl_ms?: int, namespace?: string, key?: string, scope?: string, force?: bool, stampede?: bool, fresh_ms?: int, owner?: string, lease_ms?: int} $options
+     */
+    public function queryCached(string $sql, array $params = [], array $options = [], ?string $database = null): Rows
+    {
+        $ttlMs = $options['ttl_ms'] ?? 0;
+        if (!is_int($ttlMs) || $ttlMs <= 0) {
+            throw new InvalidValueException('queryCached: options["ttl_ms"] must be a positive number of milliseconds');
+        }
+        $namespace = (string) ($options['namespace'] ?? 'query_cache');
+        $key = (string) ($options['key'] ?? self::queryCacheKey($sql, $params, (string) ($options['scope'] ?? '')));
+        $force = (bool) ($options['force'] ?? false);
+
+        if (($options['stampede'] ?? false) && !$force) {
+            $owner = (string) ($options['owner'] ?? bin2hex(random_bytes(16)));
+            $leaseMs = (int) ($options['lease_ms'] ?? 5000);
+            $read = $this->cacheGetFresh($namespace, $key, $owner, $leaseMs, $database);
+            $weCompute = ($read['lease'] ?? false) === true || ($read['refresh'] ?? false) === true;
+            $value = $read['value'] ?? null;
+            if (is_string($value) && !$weCompute) {
+                return self::rowsFromCache($value);
+            }
+            $rows = $this->query($sql, $params, $database);
+            if ($weCompute) {
+                $freshMs = (int) ($options['fresh_ms'] ?? $ttlMs);
+                $this->cacheSetFresh($namespace, $key, self::serializeRows($rows), $freshMs, $ttlMs, $database);
+            }
+
+            return $rows;
+        }
+
+        if (!$force) {
+            $hit = $this->cacheGet($namespace, $key, $database);
+            if ($hit !== null) {
+                return self::rowsFromCache($hit);
+            }
+        }
+        $rows = $this->query($sql, $params, $database);
+        $this->cacheSet($namespace, $key, self::serializeRows($rows), $ttlMs, $database);
+
+        return $rows;
+    }
+
+    /**
+     * Drop a {@see self::queryCached()} entry, e.g. after a write. Pass the same
+     * `$sql`/`$params` (and `key`/`namespace`/`scope`) used to cache it.
+     *
+     * @param array<mixed> $params
+     * @param array{namespace?: string, key?: string, scope?: string} $options
+     */
+    public function queryCacheInvalidate(string $sql, array $params = [], array $options = [], ?string $database = null): bool
+    {
+        $namespace = (string) ($options['namespace'] ?? 'query_cache');
+        $key = (string) ($options['key'] ?? self::queryCacheKey($sql, $params, (string) ($options['scope'] ?? '')));
+
+        return $this->cacheDelete($namespace, $key, $database);
+    }
+
+    /**
+     * @param array<mixed> $params
+     */
+    private static function queryCacheKey(string $sql, array $params, string $scope): string
+    {
+        $argsJson = $params === [] ? 'null' : (string) json_encode(array_values($params));
+        $h = hash_init('sha256');
+        foreach ([$sql, $argsJson, $scope] as $part) {
+            hash_update($h, pack('N', strlen($part)));
+            hash_update($h, $part);
+        }
+
+        return hash_final($h);
+    }
+
+    private static function serializeRows(Rows $rows): string
+    {
+        return (string) json_encode(['columns' => $rows->columns, 'rows' => $rows->rows]);
+    }
+
+    private static function rowsFromCache(string $value): Rows
+    {
+        $parsed = json_decode($value, true);
+        if (!is_array($parsed) || !is_array($parsed['columns'] ?? null) || !is_array($parsed['rows'] ?? null)) {
+            throw new ProtocolException('queryCached: the cached entry is not a rows payload', ErrorCode::PROTOCOL);
+        }
+
+        return new Rows(array_values($parsed['columns']), array_values($parsed['rows']));
+    }
+
+    /**
      * Open a session transaction on this connection.
      *
      * Needs SESSION_TXN. Without it, send a whole `BEGIN; …; COMMIT` script
@@ -877,6 +976,177 @@ final class Client
     public function cacheXTrim(string $namespace, string $key, int $maxLen, ?string $database = null): int
     {
         return self::int($this->cacheJson('XTrim', self::nk($namespace, $key) + ['max_len' => $maxLen], $database), 'trimmed');
+    }
+
+    // ---- cache: geospatial ---------------------------------------------------
+
+    /**
+     * Add or move members in a geo set, returning `['added' => int, 'updated' => int]`.
+     *
+     * A geo set is an ordinary sorted set keyed by position, so {@see self::cacheZRem()}
+     * and {@see self::cacheZCard()} work on it.
+     *
+     * @param list<array{member: string|Bytes, lon: float, lat: float}> $members
+     * @return array{added: int, updated: int}
+     */
+    public function cacheGeoAdd(string $namespace, string $key, array $members, ?string $database = null): array
+    {
+        if ($members === []) {
+            throw new InvalidValueException('members must not be empty');
+        }
+        $wire = [];
+        foreach ($members as $m) {
+            $wire[] = [
+                'member' => Wire::argument($m['member'] ?? '', 'member'),
+                'lon' => (float) ($m['lon'] ?? 0.0),
+                'lat' => (float) ($m['lat'] ?? 0.0),
+            ];
+        }
+        $json = $this->cacheJson('GeoAdd', self::nk($namespace, $key) + ['members' => $wire], $database);
+
+        return ['added' => self::int($json, 'added'), 'updated' => self::int($json, 'updated')];
+    }
+
+    /**
+     * Each member's position in order, null where the member is not in the set.
+     *
+     * @param list<string|Bytes> $members
+     * @return list<array{lon: float, lat: float}|null>
+     */
+    public function cacheGeoPos(string $namespace, string $key, array $members, ?string $database = null): array
+    {
+        $json = $this->cacheJson('GeoPos', self::nk($namespace, $key) + ['members' => self::byteList($members, 'members')], $database);
+        $out = [];
+        foreach (self::list($json, 'positions') as $p) {
+            $out[] = is_array($p) && is_numeric($p['lon'] ?? null)
+                ? ['lon' => (float) $p['lon'], 'lat' => (float) $p['lat']]
+                : null;
+        }
+
+        return $out;
+    }
+
+    /** Metres between two members, or null when either is absent. */
+    public function cacheGeoDist(string $namespace, string $key, string|Bytes $from, string|Bytes $to, ?string $database = null): ?float
+    {
+        $json = $this->cacheJson('GeoDist', self::nk($namespace, $key) + [
+            'from' => Wire::argument($from, 'from'),
+            'to' => Wire::argument($to, 'to'),
+        ], $database);
+        $d = $json['distance_m'] ?? null;
+
+        return is_numeric($d) ? (float) $d : null;
+    }
+
+    /**
+     * Members within a shape around a centre. Build `$from` with
+     * {@see CacheGeo::member()} or {@see CacheGeo::point()}, and `$within` with
+     * {@see CacheGeo::radius()} or {@see CacheGeo::box()}. Hits come nearest-first
+     * unless `$options['farthest_first']` is set; `$options['limit']` caps the count.
+     *
+     * @param array<string, mixed> $from
+     * @param array<string, mixed> $within
+     * @param array{farthest_first?: bool, limit?: int|null} $options
+     * @return array{count: int, members: list<array{member: string, distance_m: float, lon: float, lat: float}>}
+     */
+    public function cacheGeoSearch(string $namespace, string $key, array $from, array $within, array $options = [], ?string $database = null): array
+    {
+        $json = $this->cacheJson('GeoSearch', self::nk($namespace, $key) + [
+            'from' => $from,
+            'within' => $within,
+            'farthest_first' => (bool) ($options['farthest_first'] ?? false),
+            'limit' => $options['limit'] ?? null,
+        ], $database);
+        $members = [];
+        foreach (self::list($json, 'members') as $m) {
+            if (!is_array($m)) {
+                continue;
+            }
+            $members[] = [
+                'member' => Wire::fromByteList($m['member'] ?? [], 'member'),
+                'distance_m' => (float) ($m['distance_m'] ?? 0.0),
+                'lon' => (float) ($m['lon'] ?? 0.0),
+                'lat' => (float) ($m['lat'] ?? 0.0),
+            ];
+        }
+
+        return ['count' => self::int($json, 'count'), 'members' => $members];
+    }
+
+    // ---- cache: stream consumer groups ---------------------------------------
+
+    /**
+     * Create a consumer group reading from `$start`: an id, `0` for the whole
+     * stream, or `$` for only entries added after now.
+     *
+     * @return array{created: bool, group: string, last: string}
+     */
+    public function cacheXGroupCreate(string $namespace, string $key, string $group, string $start = '$', ?string $database = null): array
+    {
+        $json = $this->cacheJson('XGroupCreate', self::nk($namespace, $key) + ['group' => $group, 'start' => $start], $database);
+
+        return [
+            'created' => ($json['created'] ?? false) === true,
+            'group' => is_string($json['group'] ?? null) ? $json['group'] : $group,
+            'last' => is_string($json['last'] ?? null) ? $json['last'] : '',
+        ];
+    }
+
+    /**
+     * Deliver entries not yet handed to this group to `$consumer`; they stay
+     * pending until acknowledged with {@see self::cacheXAck()}.
+     *
+     * @return list<StreamEntry>
+     */
+    public function cacheXReadGroup(string $namespace, string $key, string $group, string $consumer, ?int $count = null, ?string $database = null): array
+    {
+        return self::streamEntries($this->cacheJson('XReadGroup', self::nk($namespace, $key) + [
+            'group' => $group,
+            'consumer' => $consumer,
+            'count' => $count,
+        ], $database));
+    }
+
+    /**
+     * Acknowledge delivered entries, removing them from the group's pending set.
+     *
+     * @param list<string> $ids
+     */
+    public function cacheXAck(string $namespace, string $key, string $group, array $ids, ?string $database = null): int
+    {
+        if ($ids === []) {
+            throw new InvalidValueException('ids must not be empty');
+        }
+
+        return self::int($this->cacheJson('XAck', self::nk($namespace, $key) + ['group' => $group, 'ids' => array_values($ids)], $database), 'acknowledged');
+    }
+
+    /**
+     * The group's pending entries: each id, the consumer holding it, and its
+     * delivery count.
+     *
+     * @return array{group: string, pending: list<array{id: string, consumer: string, deliveries: int}>, count: int}
+     */
+    public function cacheXPending(string $namespace, string $key, string $group, ?string $database = null): array
+    {
+        $json = $this->cacheJson('XPending', self::nk($namespace, $key) + ['group' => $group], $database);
+        $pending = [];
+        foreach (self::list($json, 'pending') as $p) {
+            if (!is_array($p)) {
+                continue;
+            }
+            $pending[] = [
+                'id' => (string) ($p['id'] ?? ''),
+                'consumer' => (string) ($p['consumer'] ?? ''),
+                'deliveries' => (int) ($p['deliveries'] ?? 0),
+            ];
+        }
+
+        return [
+            'group' => is_string($json['group'] ?? null) ? $json['group'] : $group,
+            'pending' => $pending,
+            'count' => self::int($json, 'count'),
+        ];
     }
 
     // ---- documents -----------------------------------------------------------

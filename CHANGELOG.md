@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-22
+
+The SDK joins the 1.0 series shared by every TriCoreDB client. The surface is the
+same one the 0.3.0 release documented, with the feature wave below added so the PHP
+client matches the other languages operation for operation.
+
+### Added
+
+- `Client::queryCached()` and `Client::queryCacheInvalidate()`: cache-aside over a
+  query. The result rows are kept in the cache under a key derived from the SQL, its
+  bound parameters and an optional scope; a mandatory TTL bounds how long a hit is
+  served. Pass `stampede: true` for single-flight refresh (stale-while-revalidate),
+  `force: true` to skip the cached copy, or a `key`/`scope`/`namespace` to share or
+  isolate entries. A cached payload that is not rows is rejected.
+- Cache geospatial methods `cacheGeoAdd`, `cacheGeoPos`, `cacheGeoDist` and
+  `cacheGeoSearch`, with the `CacheGeo` member/point/radius/box builders.
+- Cache stream consumer groups: `cacheXGroupCreate`, `cacheXReadGroup`, `cacheXAck`
+  and `cacheXPending`.
+- Document filter builders `Filter::nin`, `containsAll`, `exists`, `regex`,
+  `prefix`, `text`, `elemMatch`, `size`, `type`, `geoBox`, `geoNear`, `collated`,
+  `or` and `not`.
+- Document aggregation stage builders `Stage::set`, `unwind`, `unset`,
+  `replaceRoot`, `bucket`, `lookup`, `facet` and `graphLookup`.
+- `Vector` distances `l1`, `linf` and `binary`, and options on `vectorSearch`.
+
 ## [0.3.0] - 2026-10-13
 
 Every method added here needs a server at **0.1.0-rc.3 or later**. An older server

@@ -10,6 +10,7 @@ use TriCoreDb\BitOp;
 use TriCoreDb\BulkOp;
 use TriCoreDb\Bytes;
 use TriCoreDb\CacheExpiry;
+use TriCoreDb\CacheGeo;
 use TriCoreDb\CacheOp;
 use TriCoreDb\CentralityMeasure;
 use TriCoreDb\Client;
@@ -1099,6 +1100,55 @@ final class OperationsTest extends TestCase
             '{"Json":{"examples":{"negative":1,"positive":2},"index":"flat","results":[{"id":"d","metadata":{"kind":"x"},"score":0.63}],"top_k":5}}',
             null,
             static fn (Client $db): mixed => $db->vectorSearchByExamples('x-collection', 4),
+        ];
+
+        yield 'cacheGeoAdd' => [
+            '{"Cache":{"GeoAdd":{"namespace":"n","key":"k","members":[{"member":[97],"lon":1,"lat":2}]}}}',
+            '{"Json":{"added":1,"updated":0}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheGeoAdd('n', 'k', [['member' => 'a', 'lon' => 1.0, 'lat' => 2.0]]),
+        ];
+        yield 'cacheGeoPos' => [
+            '{"Cache":{"GeoPos":{"namespace":"n","key":"k","members":[[97],[98]]}}}',
+            '{"Json":{"positions":[{"lon":1,"lat":2},null]}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheGeoPos('n', 'k', ['a', 'b']),
+        ];
+        yield 'cacheGeoDist' => [
+            '{"Cache":{"GeoDist":{"namespace":"n","key":"k","from":[97],"to":[98]}}}',
+            '{"Json":{"distance_m":5}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheGeoDist('n', 'k', 'a', 'b'),
+        ];
+        yield 'cacheGeoSearch' => [
+            '{"Cache":{"GeoSearch":{"namespace":"n","key":"k","from":{"Point":{"lon":1,"lat":2}},"within":{"Radius":{"radius_m":1000}},"farthest_first":false,"limit":null}}}',
+            '{"Json":{"count":0,"members":[]}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheGeoSearch('n', 'k', CacheGeo::point(1.0, 2.0), CacheGeo::radius(1000.0)),
+        ];
+        yield 'cacheXGroupCreate' => [
+            '{"Cache":{"XGroupCreate":{"namespace":"n","key":"k","group":"g","start":"$"}}}',
+            '{"Json":{"created":true,"group":"g","last":"0-0"}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheXGroupCreate('n', 'k', 'g'),
+        ];
+        yield 'cacheXReadGroup' => [
+            '{"Cache":{"XReadGroup":{"namespace":"n","key":"k","group":"g","consumer":"c","count":null}}}',
+            '{"Json":{"entries":[],"count":0}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheXReadGroup('n', 'k', 'g', 'c'),
+        ];
+        yield 'cacheXAck' => [
+            '{"Cache":{"XAck":{"namespace":"n","key":"k","group":"g","ids":["1-0"]}}}',
+            '{"Json":{"acknowledged":1}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheXAck('n', 'k', 'g', ['1-0']),
+        ];
+        yield 'cacheXPending' => [
+            '{"Cache":{"XPending":{"namespace":"n","key":"k","group":"g"}}}',
+            '{"Json":{"group":"g","pending":[],"count":0}}',
+            null,
+            static fn (Client $db): mixed => $db->cacheXPending('n', 'k', 'g'),
         ];
     }
 
